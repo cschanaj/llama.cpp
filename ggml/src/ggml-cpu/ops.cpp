@@ -10820,10 +10820,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             ? state_work
             : state_out_base + (iv3 * H + iv1) * S_v * S_v;
 
-        // copy input state into the working buffer and operate in-place
-        // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
+        // input state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        if (n_tokens == 0) {
+            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        }
 
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
@@ -10836,39 +10837,128 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
             const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
 
-            // state is stored transposed: s_out[j*S_v + i] = S[i][j]
-            // so row j of s_out = column j of S (contiguous access)
+            const float * s_src = (t == 0) ? s_in : s_out;
 
+            // state is stored transposed: s_out[j*S_v + i] = S[i][j]
+            // process one row at a time to keep the row hot in L1 and avoid full-state sweeps
             if (kda) {
-                // precompute exp(g) into delta scratch (reused below)
                 for (int64_t i = 0; i < S_v; ++i) {
                     delta[i] = expf(g_d[i]);
                 }
-                // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
+
                 for (int64_t j = 0; j < S_v; ++j) {
-                    ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
+                    const float * row_in  = &s_src[j * S_v];
+                    float *       row_out = &s_out[j * S_v];
+
+                    float sum_k = 0.0f;
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+                    const int64_t np = (S_v & ~(GGML_F32_STEP - 1));
+                    GGML_F32_VEC vsum_k[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+                    for (int64_t i = 0; i < np; i += GGML_F32_STEP) {
+                        for (int l = 0; l < GGML_F32_ARR; ++l) {
+                            const int64_t off = i + l * GGML_F32_EPR;
+                            GGML_F32_VEC vs = GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(row_in + off), GGML_F32_VEC_LOAD(delta + off));
+                            GGML_F32_VEC_STORE(row_out + off, vs);
+                            vsum_k[l] = GGML_F32_VEC_FMA(vsum_k[l], vs, GGML_F32_VEC_LOAD(k_d + off));
+                        }
+                    }
+                    GGML_F32_VEC_REDUCE(sum_k, vsum_k);
+                    for (int64_t i = np; i < S_v; ++i) {
+                        const float s_val = row_in[i] * delta[i];
+                        row_out[i] = s_val;
+                        sum_k += s_val * k_d[i];
+                    }
+#else
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        const float s_val = row_in[i] * delta[i];
+                        row_out[i] = s_val;
+                        sum_k += s_val * k_d[i];
+                    }
+#endif
+                    const float delta_j = (v_d[j] - sum_k) * beta_val;
+
+                    float sum_q = 0.0f;
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+                    GGML_F32_VEC vdelta = GGML_F32_VEC_SET1(delta_j);
+                    GGML_F32_VEC vsum_q[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+                    for (int64_t i = 0; i < np; i += GGML_F32_STEP) {
+                        for (int l = 0; l < GGML_F32_ARR; ++l) {
+                            const int64_t off = i + l * GGML_F32_EPR;
+                            GGML_F32_VEC vs = GGML_F32_VEC_FMA(GGML_F32_VEC_LOAD(row_out + off), GGML_F32_VEC_LOAD(k_d + off), vdelta);
+                            GGML_F32_VEC_STORE(row_out + off, vs);
+                            vsum_q[l] = GGML_F32_VEC_FMA(vsum_q[l], vs, GGML_F32_VEC_LOAD(q_d + off));
+                        }
+                    }
+                    GGML_F32_VEC_REDUCE(sum_q, vsum_q);
+                    for (int64_t i = np; i < S_v; ++i) {
+                        const float s_val = row_out[i] + k_d[i] * delta_j;
+                        row_out[i] = s_val;
+                        sum_q += s_val * q_d[i];
+                    }
+#else
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        const float s_val = row_out[i] + k_d[i] * delta_j;
+                        row_out[i] = s_val;
+                        sum_q += s_val * q_d[i];
+                    }
+#endif
+                    attn_data[j] = sum_q * scale;
                 }
             } else {
-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
-            }
+                const float g_val = expf(g_d[0]);
 
-            // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
-                delta[j] = (v_d[j] - sum) * beta_val;
-            }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    const float * row_in  = &s_src[j * S_v];
+                    float *       row_out = &s_out[j * S_v];
 
-            // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
-            for (int64_t j = 0; j < S_v; ++j) {
-                ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
-            }
+                    float sum_k = 0.0f;
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+                    const int64_t np = (S_v & ~(GGML_F32_STEP - 1));
+                    GGML_F32_VEC vsum_k[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+                    for (int64_t i = 0; i < np; i += GGML_F32_STEP) {
+                        for (int l = 0; l < GGML_F32_ARR; ++l) {
+                            const int64_t off = i + l * GGML_F32_EPR;
+                            vsum_k[l] = GGML_F32_VEC_FMA(vsum_k[l], GGML_F32_VEC_LOAD(row_in + off), GGML_F32_VEC_LOAD(k_d + off));
+                        }
+                    }
+                    GGML_F32_VEC_REDUCE(sum_k, vsum_k);
+                    for (int64_t i = np; i < S_v; ++i) {
+                        sum_k += row_in[i] * k_d[i];
+                    }
+#else
+                    ggml_vec_dot_f32(S_v, &sum_k, 0, row_in, 0, k_d, 0, 1);
+#endif
+                    const float delta_j = (v_d[j] - g_val * sum_k) * beta_val;
 
-            // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
-                attn_data[j] = sum * scale;
+                    float sum_q = 0.0f;
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+                    GGML_F32_VEC vg     = GGML_F32_VEC_SET1(g_val);
+                    GGML_F32_VEC vdelta = GGML_F32_VEC_SET1(delta_j);
+                    GGML_F32_VEC vsum_q[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+                    for (int64_t i = 0; i < np; i += GGML_F32_STEP) {
+                        for (int l = 0; l < GGML_F32_ARR; ++l) {
+                            const int64_t off = i + l * GGML_F32_EPR;
+                            GGML_F32_VEC vs = GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(row_in + off), vg);
+                            vs = GGML_F32_VEC_FMA(vs, GGML_F32_VEC_LOAD(k_d + off), vdelta);
+                            GGML_F32_VEC_STORE(row_out + off, vs);
+                            vsum_q[l] = GGML_F32_VEC_FMA(vsum_q[l], vs, GGML_F32_VEC_LOAD(q_d + off));
+                        }
+                    }
+                    GGML_F32_VEC_REDUCE(sum_q, vsum_q);
+                    for (int64_t i = np; i < S_v; ++i) {
+                        const float s_val = g_val * row_in[i] + k_d[i] * delta_j;
+                        row_out[i] = s_val;
+                        sum_q += s_val * q_d[i];
+                    }
+#else
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        const float s_val = g_val * row_in[i] + k_d[i] * delta_j;
+                        row_out[i] = s_val;
+                        sum_q += s_val * q_d[i];
+                    }
+#endif
+                    attn_data[j] = sum_q * scale;
+                }
             }
 
             attn_data += S_v * H; // advance to next token
