@@ -999,8 +999,28 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 
 #define VDR_IQ2_XS_Q8_1_MMVQ 2
 
-static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+static __device__ __forceinline__ uint16_t ggml_cuda_iq2_pack_u16(const uint64_t v) {
+    const uint32_t lo  = (uint32_t) v;
+    const uint32_t hi  = (uint32_t) (v >> 32);
+    const uint32_t lo8 = ((((lo >> 4) & 0x03030303u) * 0x01041040u) >> 24) & 0xFFu;
+    const uint32_t hi8 = ((((hi >> 4) & 0x03030303u) * 0x01041040u) >> 24) & 0xFFu;
+    return (uint16_t) (lo8 | (hi8 << 8));
+}
+
+static __device__ __forceinline__ uint2 ggml_cuda_iq2_unpack_u16(const uint32_t q) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint32_t qe = __byte_perm(0x002b1908u, 0x002b1908u, q >> 0);
+    const uint32_t qo = __byte_perm(0x002b1908u, 0x002b1908u, q >> 2);
+    return make_uint2(__byte_perm(qe, qo, 0x5140u), __byte_perm(qe, qo, 0x7362u));
+#else
+    GGML_UNUSED(q);
+    return make_uint2(0, 0);
+#endif
+}
+
+template <bool packed_lut = false>
+static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1_lut(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, const void * __restrict__ grid) {
 
     const block_iq2_xs * bq2 = (const block_iq2_xs *) vbq + kbx;
 
@@ -1013,7 +1033,9 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     int sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
+        const uint2 grid_pos = packed_lut
+            ? ggml_cuda_iq2_unpack_u16(((const uint16_t *) grid)[q2[l0/2] & 0x1FF])
+            : ((const uint2 *) grid)[q2[l0/2] & 0x1FF];
         const uint32_t signs = unpack_ksigns(q2[l0/2] >> 9);
 
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1037,10 +1059,16 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     return d * sumi;
 }
 
+static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_iq2_xs_q8_1_lut<false>(vbq, bq8_1, kbx, iqs, iq2xs_grid);
+}
+
 #define VDR_IQ2_S_Q8_1_MMVQ 2
 
-static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
-    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+template <bool packed_lut = false>
+static __device__ __forceinline__ float vec_dot_iq2_s_q8_1_lut(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs, const void * __restrict__ grid) {
 
     const block_iq2_s * bq2 = (const block_iq2_s *) vbq + kbx;
 
@@ -1059,13 +1087,16 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     int sumi1 = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
-        const int * grid_pos = (const int *)(iq2s_grid + (qs[l0/2] | ((qh << (8-l0)) & 0x300)));
+        const int idx = qs[l0/2] | ((qh << (8 - l0)) & 0x300);
+        const uint2 grid_pos = packed_lut
+            ? ggml_cuda_iq2_unpack_u16(((const uint16_t *) grid)[idx])
+            : ((const uint2 *) grid)[idx];
 
         const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
         const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
 
-        const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
-        const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
+        const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
+        const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
 
         const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
@@ -1082,6 +1113,11 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    return vec_dot_iq2_s_q8_1_lut<false>(vbq, bq8_1, kbx, iqs, iq2s_grid);
 }
 
 #define VDR_IQ3_XXS_Q8_1_MMVQ 2
