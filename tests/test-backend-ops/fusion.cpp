@@ -4918,6 +4918,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             true, 16, 8, b, false, true, false));
     }
 
+    // Shared-LUT IQ types: K > 2048 (!small_k), partial 4-warp row tail, F32/BF16 bias and output, MoE n=1,4 with skip, and shared expert
+    for (ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 30, 2304, false, 1, 1, false, true, true, false, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 30, 2304, false, 1, 1, false, true, true, false, {1, 1}, false, GGML_TYPE_BF16, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_mul_mat_add(type, 1003, 1, 2304, MUL_MAT_ADD_MM_RES, GGML_TYPE_BF16, GGML_TYPE_BF16));
+        for (int64_t m_batch : {1, 4}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, m_batch, 30, 2304, true, 8, 4, false, true, true, false, {1, 1}, true));
+        }
+        test_cases.emplace_back(new test_mul_mat_id_shared(type, 1, true));
+        test_cases.emplace_back(new test_mul_mat_id_shared(type, 4, true));
+        test_cases.emplace_back(new test_mul_mat_id_shared(type, 1, false, GGML_TYPE_BF16));
+    }
+
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
     // columns on both sides of the 8 and 16 column tiles
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
