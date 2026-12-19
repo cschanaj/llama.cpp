@@ -73,6 +73,58 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
     }
 }
 
+// Stage small (<= 2 KB) IQ grid lookup tables into shared memory on CUDA to replace divergent L1 gathers.
+static constexpr __device__ int mmvq_iq_lut_n_u32(ggml_type type) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS: return 512;
+        case GGML_TYPE_IQ3_XXS: return 256;
+        case GGML_TYPE_IQ3_S:   return 512;
+        default:                return 0;
+    }
+#else
+    GGML_UNUSED(type);
+    return 0;
+#endif
+}
+
+template <ggml_type type, int nthreads>
+static __device__ __forceinline__ void mmvq_load_iq_lut(uint32_t * __restrict__ dst, const int tid) {
+    constexpr int n = mmvq_iq_lut_n_u32(type);
+    if constexpr (n > 0) {
+        const uint32_t * src = nullptr;
+        if constexpr (type == GGML_TYPE_IQ2_XXS) {
+            src = (const uint32_t *) iq2xxs_grid;
+        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            src = iq3xxs_grid;
+        } else if constexpr (type == GGML_TYPE_IQ3_S) {
+            src = iq3s_grid;
+        }
+#pragma unroll
+        for (int i = tid; i < n; i += nthreads) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ float mmvq_vec_dot(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+        const int & kbx, const int & iqs, const uint32_t * __restrict__ lut_shared) {
+    if constexpr (mmvq_iq_lut_n_u32(type) > 0) {
+        if constexpr (type == GGML_TYPE_IQ2_XXS) {
+            return vec_dot_iq2_xxs_q8_1_lut(vbq, bq8_1, kbx, iqs, (const uint64_t *) lut_shared);
+        } else if constexpr (type == GGML_TYPE_IQ3_XXS) {
+            return vec_dot_iq3_xxs_q8_1_lut(vbq, bq8_1, kbx, iqs, lut_shared);
+        } else if constexpr (type == GGML_TYPE_IQ3_S) {
+            return vec_dot_iq3_s_q8_1_lut(vbq, bq8_1, kbx, iqs, lut_shared);
+        }
+    }
+    GGML_UNUSED(lut_shared);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    return vec_dot_q_cuda(vbq, bq8_1, kbx, iqs);
+}
+
 static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q1_0:    return VDR_Q1_0_Q8_1_MMVQ;
@@ -681,6 +733,11 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M:
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+#endif
         case GGML_TYPE_TQ1_0:
         case GGML_TYPE_TQ2_0:
             return true;
@@ -789,13 +846,19 @@ static __global__ void mul_mat_vec_q(
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int lut_n_u32 = mmvq_iq_lut_n_u32(type);
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    __shared__ alignas(8) uint32_t lut_shared[lut_n_u32 > 0 ? lut_n_u32 : 1];
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
+
+    if constexpr (lut_n_u32 > 0) {
+        mmvq_load_iq_lut<type, nwarps*warp_size>(lut_shared, tid);
+        __syncthreads();
+    }
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
@@ -922,6 +985,8 @@ static __global__ void mul_mat_vec_q(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
+    constexpr bool split_gate_loop = small_k || (lut_n_u32 > 0 && rows_per_cuda_block > 1);
+
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
 
@@ -953,20 +1018,20 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
-                if constexpr (has_fusion && !small_k) {
+                tmp[j][i] += mmvq_vec_dot<type>(
+                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, lut_shared);
+                if constexpr (has_fusion && !split_gate_loop) {
                     if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        tmp_gate[j][i] += mmvq_vec_dot<type>(
+                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, lut_shared);
                     }
                 }
             }
         }
     }
 
-    // With several rows per block (small_k), it is faster to read the gate weights in a separate loop
-    if constexpr (has_fusion && small_k) {
+    // With several rows per block (small_k or shared-LUT), it is faster to read the gate weights in a separate loop
+    if constexpr (has_fusion && split_gate_loop) {
         if (use_gate) {
             for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
                 const int kby = kbx * (qk/QK8_1);
@@ -975,8 +1040,8 @@ static __global__ void mul_mat_vec_q(
                 for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
                     for (int i = 0; i < rows_per_cuda_block; ++i) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        tmp_gate[j][i] += mmvq_vec_dot<type>(
+                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs, lut_shared);
                     }
                 }
             }
