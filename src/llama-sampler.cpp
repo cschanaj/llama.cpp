@@ -2689,30 +2689,50 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
     auto * ctx = (llama_sampler_penalties *) smpl->ctx;
 
     if ((ctx->penalty_last_n == 0) ||
-        (ctx->penalty_repeat == 1.0f && ctx->penalty_freq == 0.0f && ctx->penalty_present == 0.0f)) {
+        (ctx->penalty_repeat == 1.0f && ctx->penalty_freq == 0.0f && ctx->penalty_present == 0.0f) ||
+        ctx->token_count.empty()) {
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
-            continue;
-        }
-
-        const int count = token_iter->second;
-
+    auto apply_penalty = [&](llama_token_data & data, int count) {
         assert(count > 0 && count <= ctx->penalty_last_n);
 
         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
+        if (data.logit <= 0) {
+            data.logit *= ctx->penalty_repeat;
         } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
+            data.logit /= ctx->penalty_repeat;
         }
 
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        data.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // fast path when cur_p is indexed by token id
+    bool direct = !cur_p->sorted && cur_p->size > ctx->token_count.size();
+    if (direct) {
+        for (const auto & [token_id, count] : ctx->token_count) {
+            if (token_id < 0 || (size_t) token_id >= cur_p->size || cur_p->data[token_id].id != token_id) {
+                direct = false;
+                break;
+            }
+        }
+    }
+
+    if (direct) {
+        for (const auto & [token_id, count] : ctx->token_count) {
+            apply_penalty(cur_p->data[token_id], count);
+        }
+    } else {
+        // Apply frequency and presence penalties to the cur_p
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+            if (token_iter == ctx->token_count.end()) {
+                continue;
+            }
+
+            apply_penalty(cur_p->data[i], token_iter->second);
+        }
     }
 
     cur_p->sorted = false;
