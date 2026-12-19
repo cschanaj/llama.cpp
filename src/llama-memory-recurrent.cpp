@@ -1262,3 +1262,24 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
     }
     return (int32_t)(idx * mem->size) + src0;
 }
+
+bool llama_memory_recurrent_context::s_copy_is_identity(uint32_t n_seqs) const {
+    if (is_full || n_seqs == 0 || mem->rs_z >= 0 || mem->n != n_seqs) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < n_seqs; ++i) {
+        const uint32_t cell_idx = i + mem->head;
+        if (mem->cells[cell_idx].src0 != (int32_t) cell_idx) {
+            return false;
+        }
+        if (mem->n_rs_seq > 0 && !mem->cells[cell_idx].seq_id.empty()) {
+            const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
+            if (seq >= 0 && (size_t) seq < mem->rs_idx.size() && mem->rs_idx[seq] != 0) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
