@@ -1411,6 +1411,89 @@ struct ggml_cuda_stream_context {
     }
 };
 
+struct ggml_cuda_mmvq_q8_1_cache {
+    bool         enabled    = false;
+    bool         capturing  = false;
+    const void * src_ptr    = nullptr;
+    size_t       src_span   = 0;
+    int64_t      ne[4]      = {};
+    int64_t      s[3]       = {};
+    int          stream_no  = -1;
+
+    int          buf_device = -1;
+    void *       buf        = nullptr;
+    size_t       buf_size   = 0;
+
+    static size_t tensor_span(const ggml_tensor * t) {
+        size_t span = ggml_type_size(t->type) * (size_t) t->ne[0] / ggml_blck_size(t->type);
+        if (t->ne[1] > 1) { span += (size_t)(t->ne[1] - 1) * t->nb[1]; }
+        if (t->ne[2] > 1) { span += (size_t)(t->ne[2] - 1) * t->nb[2]; }
+        if (t->ne[3] > 1) { span += (size_t)(t->ne[3] - 1) * t->nb[3]; }
+        return std::max(span, ggml_nbytes(t));
+    }
+
+    bool matches(int dev, const ggml_tensor * src1, int64_t s11, int64_t s12, int64_t s13, int cur_stream) const {
+        return enabled && buf != nullptr &&
+               buf_device == dev &&
+               src_ptr == src1->data &&
+               stream_no == cur_stream &&
+               ne[0] == src1->ne[0] && ne[1] == src1->ne[1] &&
+               ne[2] == src1->ne[2] && ne[3] == src1->ne[3] &&
+               s[0] == s11 && s[1] == s12 && s[2] == s13;
+    }
+
+    void invalidate() {
+        src_ptr = nullptr;
+    }
+
+    void invalidate_if_overlaps(const ggml_tensor * dst) {
+        if (src_ptr == nullptr || dst == nullptr || dst->data == nullptr) {
+            return;
+        }
+        const size_t dst_span = tensor_span(dst);
+        if (dst_span == 0) {
+            return;
+        }
+        const uintptr_t a0 = (uintptr_t) src_ptr;
+        const uintptr_t a1 = a0 + src_span;
+        const uintptr_t b0 = (uintptr_t) dst->data;
+        const uintptr_t b1 = b0 + dst_span;
+        if (a0 < b1 && b0 < a1) {
+            src_ptr = nullptr;
+        }
+    }
+
+    void * alloc_for(int dev, const ggml_tensor * src1, int64_t s11, int64_t s12, int64_t s13, int cur_stream, size_t need_bytes) {
+        if (buf == nullptr || buf_device != dev || buf_size < need_bytes) {
+            if (capturing) {
+                return nullptr;
+            }
+            release();
+            ggml_cuda_set_device(dev);
+            CUDA_CHECK(cudaMalloc(&buf, need_bytes));
+            buf_size   = need_bytes;
+            buf_device = dev;
+        }
+        src_ptr   = src1->data;
+        src_span  = tensor_span(src1);
+        ne[0] = src1->ne[0]; ne[1] = src1->ne[1]; ne[2] = src1->ne[2]; ne[3] = src1->ne[3];
+        s[0]  = s11;         s[1]  = s12;         s[2]  = s13;
+        stream_no = cur_stream;
+        return buf;
+    }
+
+    void release() {
+        if (buf != nullptr) {
+            ggml_cuda_set_device(buf_device);
+            CUDA_CHECK(cudaFree(buf));
+            buf        = nullptr;
+            buf_size   = 0;
+            buf_device = -1;
+        }
+        src_ptr = nullptr;
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1420,6 +1503,7 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
 
     int curr_stream_no = 0;
+    ggml_cuda_mmvq_q8_1_cache mmvq_q8_1_cache;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

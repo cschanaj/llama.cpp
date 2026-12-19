@@ -703,6 +703,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+    mmvq_q8_1_cache.release();
+
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -3978,6 +3980,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            struct q8_1_cache_guard {
+                ggml_cuda_mmvq_q8_1_cache & cache;
+                q8_1_cache_guard(ggml_cuda_mmvq_q8_1_cache & c, bool is_capturing) : cache(c) {
+                    cache.enabled   = true;
+                    cache.capturing = is_capturing;
+                    cache.invalidate();
+                }
+                ~q8_1_cache_guard() {
+                    cache.invalidate();
+                    cache.enabled   = false;
+                    cache.capturing = false;
+                }
+            } q8_cache_scope(cuda_ctx->mmvq_q8_1_cache, use_cuda_graph && cuda_graph_update_required);
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
                 if (is_concurrent_event_active) {
@@ -3994,6 +4010,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                         is_concurrent_event_active = false;
                         concurrent_event           = nullptr;
+                        cuda_ctx->mmvq_q8_1_cache.invalidate();
                     } else {
                         GGML_ASSERT (concurrent_event->stream_mapping.find(node) != concurrent_event->stream_mapping.end());
                         cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
@@ -4029,6 +4046,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+                    for (int k = i; k <= i + nodes_to_skip; ++k) {
+                        cuda_ctx->mmvq_q8_1_cache.invalidate_if_overlaps(cgraph->nodes[k]);
+                    }
                     i += nodes_to_skip;
                     continue;
                 }
@@ -4050,6 +4070,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+
+                cuda_ctx->mmvq_q8_1_cache.invalidate_if_overlaps(node);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
