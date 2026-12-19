@@ -691,9 +691,15 @@ inline static void ggml_vec_mad1_f32(const int n, float * y, const float * x, co
     vDSP_vsmsa(x, 1, &s, &b, y, 1, n);
 #elif defined(GGML_SIMD)
     #if defined(__ARM_FEATURE_SVE)
-        // scalar ; TODO: Write SVE code
-        for (int i = 0; i < n; ++i) {
-            y[i] = x[i]*s + b;
+        const svfloat32_t vs = svdup_n_f32(s);
+        const svfloat32_t vb = svdup_n_f32(b);
+        const int64_t vlen = (int64_t) svcntw();
+
+        for (int64_t i = 0; i < n; i += vlen) {
+            const svbool_t pg = svwhilelt_b32_s64(i, (int64_t) n);
+            svfloat32_t ax = svld1_f32(pg, x + i);
+            svfloat32_t ay = svmad_f32_x(pg, ax, vs, vb);
+            svst1_f32(pg, y + i, ay);
         }
     #elif defined(__riscv_v)
         for (int i = 0, avl; i < n; i += avl) {
