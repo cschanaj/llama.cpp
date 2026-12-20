@@ -237,6 +237,23 @@ static void test_matmul_highdim(ggml_backend_t backend, int64_t M, int64_t N, in
 
 // MUL_MAT_ID (MoE) check, std (vec_dot) is trusted as the reference
 //
+// Fetch the repack extra buffer type through the public proc-address API
+static ggml_backend_buffer_type_t get_cpu_repack_buft(void) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        return NULL;
+    }
+    ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+    ggml_backend_dev_get_extra_bufts_t get_extra =
+        (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_dev_get_extra_bufts");
+    if (!get_extra) {
+        return NULL;
+    }
+    ggml_backend_buffer_type_t * bufts = get_extra(cpu_dev);
+    // the only extra buffer type the CPU backend exposes is CPU_REPACK
+    return (bufts && *bufts) ? *bufts : NULL;
+}
+
 // src0 (as, quant): [K, R, n_experts]   ne0 = K (reduction), ne1 = R rows per expert, ne2 = experts
 // src1 (b, F32)   : [K, b_slots, batch]  ne0 = K (reduction), ne1 = b_slots (b rows, broadcast over k columns)
 // ids             : [k, batch]           expert picked per (slot, batch row); k % b_slots == 0
@@ -244,7 +261,12 @@ static void test_matmul_highdim(ggml_backend_t backend, int64_t M, int64_t N, in
 // against expert ids[t*k+id]. b_slots = 1 is the common MoE case (all top-k experts see one input row).
 static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_t n_experts,
                             int64_t k, int64_t b_slots, int64_t batch, ggml_type quant_type,
-                            bool src1_strided = false) {
+                            bool src1_strided = false, bool use_repack = false, bool skip_slots = false) {
+    ggml_backend_buffer_type_t repack_buft = use_repack ? get_cpu_repack_buft() : NULL;
+    if (use_repack && !repack_buft) {
+        return;
+    }
+
     srand(0xBEEF);
 
     const int64_t n_as  = K * R * n_experts;
@@ -264,6 +286,7 @@ static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_
     int64_t ne_b[4]   = { K, b_slots, batch, 1 };
     int64_t ne_ids[4] = { k, batch, 1, 1 };
     struct ggml_tensor * src0  = ggml_new_tensor(ctx, quant_type,  4, ne_as);
+    struct ggml_tensor * src0_rep = use_repack ? ggml_new_tensor(ctx, quant_type, 4, ne_as) : NULL;
     struct ggml_tensor * ids_t = ggml_new_tensor(ctx, GGML_TYPE_I32, 4, ne_ids);
     struct ggml_tensor * src1;
     struct ggml_tensor * src1_base = NULL;
@@ -279,36 +302,62 @@ static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_
     struct ggml_tensor * dst = ggml_mul_mat_id(ctx, src0, src1, ids_t);
     ggml_build_forward_expand(gf, dst);
 
+    struct ggml_cgraph * gf_rep  = NULL;
+    struct ggml_tensor * dst_rep = NULL;
+    ggml_backend_buffer_t buf_rep = NULL;
+    if (use_repack) {
+        gf_rep  = ggml_new_graph(ctx);
+        dst_rep = ggml_mul_mat_id(ctx, src0_rep, src1, ids_t);
+        ggml_build_forward_expand(gf_rep, dst_rep);
+
+        buf_rep = ggml_backend_buft_alloc_buffer(repack_buft, ggml_nbytes(src0_rep));
+        ggml_backend_tensor_alloc(buf_rep, src0_rep, ggml_backend_buffer_get_base(buf_rep));
+        if (!src0_rep->extra) {
+            ggml_backend_buffer_free(buf_rep);
+            ggml_free(ctx);
+            free(as_ref); free(b_ref); free(ids); free(dst_ref); free(dst_tiled);
+            return;
+        }
+    }
+
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
 
     // deterministic balanced routing: each expert gets ~ k*batch/n_experts rows
     for (int64_t t = 0; t < batch; t++) {
         for (int64_t e = 0; e < k; e++) {
-            ids[t * k + e] = (int32_t) ((t * k + e) % n_experts);
+            ids[t * k + e] = (skip_slots && (t + e) % 5 == 0) ? -1 : (int32_t) ((t * k + e) % n_experts);
         }
     }
 
     fill_tensor(src1, b_ref, b_slots * batch, K, GGML_TYPE_F32);
     fill_tensor(src0, as_ref, R * n_experts, K, quant_type);
+    if (use_repack) {
+        fill_tensor(src0_rep, as_ref, R * n_experts, K, quant_type);
+    }
     ggml_backend_tensor_set(ids_t, ids, 0, ggml_nbytes(ids_t));
 
     cpu_set_use_ref(backend, true);
     ggml_backend_graph_compute(backend, gf);
     ggml_backend_tensor_get(dst, dst_ref, 0, ggml_nbytes(dst));
     cpu_set_use_ref(backend, false);
-    ggml_backend_graph_compute(backend, gf);
-    ggml_backend_tensor_get(dst, dst_tiled, 0, ggml_nbytes(dst));
+    if (use_repack) {
+        ggml_backend_graph_compute(backend, gf_rep);
+        ggml_backend_tensor_get(dst_rep, dst_tiled, 0, ggml_nbytes(dst_rep));
+    } else {
+        ggml_backend_graph_compute(backend, gf);
+        ggml_backend_tensor_get(dst, dst_tiled, 0, ggml_nbytes(dst));
+    }
 
-    // same quantized inputs, so a large difference is a bug in the tiled path
+    // same quantized inputs, so a large difference is a bug in the tiled/repack path
     float max_err, rms_err;
     compare_f32(dst_ref, dst_tiled, n_dst, &max_err, &rms_err);
     float tol = 1e-3f;
 
-    printf("TEST mul_mat_id %lldx%lldx%lld * %lldx%lldx%lld ids[%lld,%lld] (%s%s): %s (max_err: %f, rms: %f, tolerance: %f)\n",
+    printf("TEST mul_mat_id %lldx%lldx%lld * %lldx%lldx%lld ids[%lld,%lld] (%s%s%s): %s (max_err: %f, rms: %f, tolerance: %f)\n",
            (long long)K, (long long)R, (long long)n_experts,
            (long long)K, (long long)b_slots, (long long)batch,
            (long long)k, (long long)batch,
-           ggml_type_name(quant_type), src1_strided ? ", strided-b" : "",
+           ggml_type_name(quant_type), src1_strided ? ", strided-b" : "", use_repack ? ", repack" : "",
            (max_err <= tol) ? "PASS" : "FAIL", max_err, rms_err, tol);
 
     if (max_err > tol) {
@@ -316,7 +365,8 @@ static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_
         for (int64_t i = 0; i < n_dst && shown < 8; ++i) {
             float err = fabsf(dst_ref[i] - dst_tiled[i]);
             if (err > tol) {
-                printf("  tiled vs std: i=%lld (row=%lld slot=%lld batch=%lld) std=%f tiled=%f err=%f\n",
+                printf("  %s vs std: i=%lld (row=%lld slot=%lld batch=%lld) std=%f got=%f err=%f\n",
+                       use_repack ? "repack" : "tiled",
                        (long long)i, (long long)(i % R), (long long)((i / R) % k), (long long)(i / (R * k)),
                        dst_ref[i], dst_tiled[i], err);
                 ++shown;
@@ -325,6 +375,9 @@ static void test_mul_mat_id(ggml_backend_t backend, int64_t K, int64_t R, int64_
         ++n_failed;
     }
 
+    if (buf_rep) {
+        ggml_backend_buffer_free(buf_rep);
+    }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     free(as_ref); free(b_ref); free(ids); free(dst_ref); free(dst_tiled);
@@ -361,23 +414,6 @@ static double time_graph_compute_best(ggml_backend_t backend, struct ggml_cgraph
         if (t < best) best = t;
     }
     return best;
-}
-
-// Fetch the repack extra buffer type through the public proc-address API
-static ggml_backend_buffer_type_t get_cpu_repack_buft(void) {
-    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    if (!cpu_dev) {
-        return NULL;
-    }
-    ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
-    ggml_backend_dev_get_extra_bufts_t get_extra =
-        (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_dev_get_extra_bufts");
-    if (!get_extra) {
-        return NULL;
-    }
-    ggml_backend_buffer_type_t * bufts = get_extra(cpu_dev);
-    // the only extra buffer type the CPU backend exposes is CPU_REPACK
-    return (bufts && *bufts) ? *bufts : NULL;
 }
 
 struct bench_row {
@@ -696,6 +732,18 @@ int main(int argc, char ** argv) {
     test_matmul(backend, 256, 512, 256, GGML_TYPE_IQ1_M);
     test_mul_mat_id(backend,  256,  256,   2, 8, 1,  64, GGML_TYPE_Q4_K);  // single block, cne1 = 256
     test_mul_mat_id(backend,  512,  300,   4, 2, 1, 150, GGML_TYPE_IQ2_XXS); // iq type, imatrix quant
+
+    // CPU_REPACK MUL_MAT_ID: gemv (<4), gemm + 16-row tile + gemv tail + col strip (>256) + skipped (-1) + non-broadcast
+    test_mul_mat_id(backend,  512,   64,   4, 2, 1,   3, GGML_TYPE_Q4_K, false, true, false);
+    test_mul_mat_id(backend,  512,  320,   4, 2, 1,  35, GGML_TYPE_Q4_K, false, true, true);
+    test_mul_mat_id(backend,  512,   64,   4, 2, 2,  19, GGML_TYPE_Q4_K, false, true, false);
+    const ggml_type repack_types[] = {
+        GGML_TYPE_Q1_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K,
+        GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4
+    };
+    for (size_t i = 0; i < sizeof(repack_types) / sizeof(repack_types[0]); ++i) {
+        test_mul_mat_id(backend, 512, 64, 4, 2, 1, 19, repack_types[i], false, true, true);
+    }
 
     if (run_fuzz) {
         printf("Running fuzz tests.\n");
